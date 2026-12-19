@@ -7,7 +7,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "incontrol"
-version = "0.2.0"
+version = "0.2.16"
 edition = "2024"
 license = "MIT"
 description = "InControl for Horizon: spawn.json deny rules and loot.json drop rules"

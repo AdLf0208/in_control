@@ -10,12 +10,13 @@
 # approves publishing (campaign ARCHITECTURE.md §8).
 id = "incontrol"
 name = "InControl!"
-version = "0.2.0"
+version = "0.2.16"
 description = """Spawn and loot control driven by two JSON rule files a pack author edits by hand:
-config/incontrol/spawn.json denies a fresh mob by id, mod, dimension, height or block/sky light,
-and config/incontrol/loot.json removes, replaces or adds the drops of a mob or a block. Rules are
-ordered, first match wins unless a rule says "continue", /incontrol reload re-reads both files and
-/incontrol status prints what is in force. Summon-aid, area, phase, finalize and despawn rules are
+config/incontrol/spawn.json denies a fresh mob by id, mod, dimension, height, block/sky light,
+weather, difficulty, distance to the nearest player or mob count, and config/incontrol/loot.json
+removes, replaces or adds the drops of a mob or a block.
+Rules are ordered, first match wins unless a rule says "continue", /incontrol reload re-reads both
+files and /incontrol status prints what is in force. Summon-aid, area, event and spawner rules are
 not ported yet."""
 authors = ["McJty", "AdLf0208"]
 # The content API: exact and checked.
@@ -30,5 +31,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0b14f8acfd97fa2c750e42795249dcc981178ca4"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

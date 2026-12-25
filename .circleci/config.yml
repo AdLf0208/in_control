@@ -1,0 +1,631 @@
+# Tier G CircleCI template — PARAMETERIZED (balanced secondary to GitHub
+# Actions; see ports/_shared/github-actions-pipeline.md routing section).
+# Generalized 2026-12-15 from the proven per-mod configs:
+#   solcarrot: test/circleci-solcarrot in AdLf0208/spice_of_life_carrot_edition
+#     (374-line config; ladder docker cimg/rust:1.99.1 + e2e machine
+#     ubuntu-2404 large — pipeline 9/10 A/B green, see that file's header)
+#   moredragoneggs ladder: test/circleci-moredragoneggs in
+#     AdLf0208/more_dragon_eggs (81-line docker ladder, medium, cargo cache
+#     keyed arch+manifest+Cargo.toml checksums over target+registry)
+#   moredragoneggs e2e: test/circleci-e2e-moredragoneggs (machine large.gen2)
+# Credits (https://circleci.com/pricing/price-list, fetched 2026-12-15):
+# Docker Large x86 20 credits/min, Medium 10, Small 5; Linux VM Large
+# (gen1) 20/min, Large Gen2 36/min. Free plan: 30,000 credits/month for
+# personal usage + 1 GB network / 2 GB-months storage included, beyond
+# which usage draws credits (https://circleci.com/docs/guides/plans-pricing/credits/).
+# Storage is priced at 420 credits/GB on the price list; keep caches small.
+#
+# HOW TO ADAPT (gh-slice.sh prepare --backend circle does this):
+#   incontrol -> mod id (cache keys, MOD_ID env, CLONE symlink)
+#   e2e.sh   -> entry harness script under tools/ (default e2e.sh)
+#   true / false -> "true"/"false" env knobs
+# Pipeline parameter run_e2e (default true) lets a ladder-only dispatch
+# skip the e2e job body; gh-slice passes {"run_e2e": false} for kind=ladder.
+# Executors: ladder = docker cimg/rust:1.99.1 resource_class medium
+# (10 credits/min, proven); e2e = machine ubuntu-2404:current resource_class
+# large gen1 (20 credits/min) DEFAULT — cost A/B (var/migration/
+# circleci-cost-solcarrot.md): machine e2e 505.777s / 513.238s vs docker
+# 529.042s on the same build id, cache restore 768ms, longest job 14.7%
+# of the 1h Free cap. Docker-large (cimg-based e2e, pipeline-10 form) is
+# the documented fallback if a plan refuses machine-large (xlarge was
+# plan-refused there too); large.gen2 = 36/min variant was proven by the
+# moredragoneggs e2e config. Pin-built launcher fallback is NOT ported to
+# CircleCI (released 0.2.123 direct only, proven at ee172b7; placement
+# assessed in the cost report s4 if a future pin refuses calls).
+# Artifacts: logs (text) always; e2e-shots and ports/_shared/evidence (harness
+# PNG screenshots, not Mojang files) stored separately for local read-open via
+# gh-slice mirror — never committed. Mojang jars/libraries/resources stay in
+# the ephemeral workspace only.
+# Hardened 2026-12-16 (var/migration/pipeline-template-hardening.md):
+#   - layout step defines E2E_DATA/E2E_CONFIG/E2E_HOME before writing .e2e-env
+#     (fixes `/bin/bash: line 20: E2E_HOME: unbound variable` under set -u);
+#   - heredocs use `<<'PYEOF'` (a `\<<` escaped redirect read a file named
+#     PYEOF -> "PYEOF: No such file or directory");
+#   - apt step captures the apt chain status separately from the PIL check;
+#   - long steps use set -eu and long silent phases keep the 60 s keepalive.
+version: 2.1
+
+parameters:
+  run_e2e:
+    type: boolean
+    default: true
+  # Push-triggered pipelines use the defaults: dispatch_tests=false -> every
+  # workflow is skipped (0 jobs, 0 credits). Only an explicit API dispatch
+  # from gh-slice.sh passes dispatch_tests=true. This stops every branch push
+  # (prepare, harness edit) from auto-running a full e2e (measured
+  # 2026-12-16: 247 webhook full workflows / 30,795 credits in ~17 h vs 203
+  # API workflows, and 117 head SHAs ran both a webhook and an API full).
+  dispatch_tests:
+    type: boolean
+    default: false
+
+jobs:
+  ladder:
+    docker:
+      - image: cimg/rust:1.99.1
+    resource_class: medium
+    environment:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - checkout
+      - run:
+          name: Toolchain versions (pinned Rust 1.99.1 image)
+          command: |
+            mkdir -p logs
+            {
+              rustc --version
+              cargo --version
+              rustup component add clippy rustfmt || true
+              cargo clippy --version || true
+              cargo fmt --version || true
+              python3 --version || true
+            } 2>&1 | tee logs/toolchain.log
+      - restore_cache:
+          name: Restore cargo cache (target + registry, manifest-keyed)
+          keys:
+            - incontrol-cargo-{{ arch }}-{{ checksum "horizon-mod.toml" }}-{{ checksum "Cargo.toml" }}-v1
+            - incontrol-cargo-{{ arch }}-{{ checksum "horizon-mod.toml" }}-
+      - restore_cache:
+          keys:
+            - incontrol-sdk-{{ checksum "horizon-mod.toml" }}-v1
+            - incontrol-sdk-
+      - run:
+          name: Pin facts + fetch/verify SDK api-source slice (GH template pattern)
+          command: |
+            set -eu
+            # cimg/rust:1.99.1 ships Python 3.10 (no tomllib, 3.11+); read the
+            # manifest pin with grep/sed instead (run 13:36Z failure quoted in
+            # var/migration/circleci-test-solcarrot.md retry section).
+            pin=$(grep -E '^horizon[[:space:]]*=' horizon-mod.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+            echo "SDK_PIN=$pin"
+            echo "$pin" > logs/sdk-pin.txt
+            if [ ! -f .horizon/sdk/api/crates/horizon-mod-api/Cargo.toml ]; then
+              base="https://dl.playhorizon.dev/sdk-$pin"
+              mkdir -p .sdk-cache .horizon/sdk/api
+              curl -fsSLO "$base/sdk.json"
+              curl -fsSLO "$base/SHA256SUMS"
+              curl -fsSLO "$base/api-source.tar.xz"
+              mv sdk.json SHA256SUMS api-source.tar.xz .sdk-cache/
+              grep '  api-source.tar.xz$' .sdk-cache/SHA256SUMS | (cd .sdk-cache && sha256sum -c --quiet -)
+              echo "SDK api-source fetched + sha256-verified for pin $pin"
+            fi
+            mkdir -p .horizon/sdk/api
+            if [ ! -f .horizon/sdk/api/crates/horizon-mod-api/Cargo.toml ]; then
+              tar -xJf .sdk-cache/api-source.tar.xz -C .horizon/sdk/api
+            fi
+            test -f .horizon/sdk/api/crates/horizon-mod-api/Cargo.toml
+            echo "SDK api-source materialised at .horizon/sdk/api"
+      - save_cache:
+          key: incontrol-sdk-{{ checksum "horizon-mod.toml" }}-v1
+          paths:
+            - .sdk-cache
+      - run:
+          name: cargo fmt --check
+          command: |
+            set +e
+            cargo fmt --check 2>&1 | tee logs/fmt.log
+            code=${PIPESTATUS[0]}
+            echo "EXIT:$code" | tee -a logs/fmt.log
+            exit $code
+      - run:
+          name: cargo test
+          command: |
+            set +e
+            cargo test 2>&1 | tee logs/unit.log
+            code=${PIPESTATUS[0]}
+            echo "EXIT:$code" | tee -a logs/unit.log
+            exit $code
+      - run:
+          name: cargo clippy -D warnings
+          command: |
+            set +e
+            cargo clippy --all-targets -- -D warnings 2>&1 | tee logs/clippy.log
+            code=${PIPESTATUS[0]}
+            echo "EXIT:$code" | tee -a logs/clippy.log
+            exit $code
+      - save_cache:
+          name: Save cargo cache
+          key: incontrol-cargo-{{ arch }}-{{ checksum "horizon-mod.toml" }}-{{ checksum "Cargo.toml" }}-v1
+          paths:
+            - target
+            - ~/.cargo/registry
+      - store_artifacts:
+          path: logs
+          destination: logs
+
+  e2e:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: large
+    environment:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - checkout
+      - run:
+          name: Apt deps (GH parity-hosted lavapipe set + PIL in active python3)
+          command: |
+            mkdir -p logs
+            set +e
+            {
+              echo "python3: $(python3 --version 2>&1)"
+              sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends pkg-config libasound2-dev libudev-dev mesa-vulkan-drivers libvulkan1 xvfb x11-utils libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libxkbcommon0 libxkbcommon-x11-0 libgl1 libegl1 libfontconfig1-dev libxkbcommon-dev libxcb1-dev libwayland-dev libvulkan-dev libxkbcommon-x11-dev python3-pil
+              echo "apt-get EXIT:$?"
+            } 2>&1 | tee logs/apt.log
+            code=${PIPESTATUS[0]}
+            # The brace group's last command is echo, so assert the apt chain
+            # status explicitly (the old group ended with `ls ... || true`,
+            # which masked apt failures as EXIT:0).
+            grep -q '^apt-get EXIT:0$' logs/apt.log || code=1
+            # ubuntu-2404:current exposes pyenv Python 3.15 as python3
+            # (measured: Python 3.15.2), so apt python3-pil (system 3.12)
+            # is invisible to harnesses -> ModuleNotFoundError PIL (six
+            # jobs 2026-12-16). Install Pillow into the active python3.
+            if ! python3 -c 'import PIL' >/dev/null 2>&1; then
+              python3 -m pip install --break-system-packages --quiet pillow \
+                || sudo env "PATH=$PATH" "$(command -v python3)" -m pip install --break-system-packages --quiet pillow
+            fi
+            # Assert Pillow explicitly after it and fail the step if the
+            # active python3 still cannot import it.
+            if ! python3 -c 'import PIL; print("PIL ok", PIL.__version__)' >> logs/apt.log 2>&1; then
+              echo "PIL import failed for $(command -v python3)" >> logs/apt.log
+              code=1
+            fi
+            ls /usr/share/vulkan/icd.d/ >> logs/apt.log 2>&1 || true
+            echo "EXIT:$code" | tee -a logs/apt.log
+            exit $code
+      - run:
+          name: Pin facts + e2e root layout (env file for later steps)
+          command: |
+            set -euo pipefail
+            mkdir -p logs
+            # Outside the workspace (like GH $RUNNER_TEMP): native-build
+            # scans $PWD and rejects .toml files under .e2e-root/.../tools/
+            # fixtures as unexpected package paths (pipeline 4, quoted).
+            E2E_ROOT="$HOME/.e2e-root"
+            # Define these in THIS shell before writing .e2e-env: set -u makes
+            # `echo "export HOME=$E2E_HOME"` abort when E2E_HOME is only a
+            # string intended for later steps (measured 2026-12-16:
+            # /bin/bash: line 20: E2E_HOME: unbound variable on every new
+            # Circle e2e job; the file was never written).
+            E2E_DATA="$E2E_ROOT/root/data"
+            E2E_CONFIG="$E2E_ROOT/root/config"
+            E2E_HOME="$E2E_ROOT/root/home"
+            mkdir -p "$E2E_DATA" "$E2E_CONFIG" "$E2E_HOME" "$E2E_ROOT/scratch" \
+              "$PWD/e2e-shots" "$PWD/ports/_shared/evidence"
+            # Keep a placeholder so the evidence store_artifacts path exists
+            # even on failures before the e2e step (harness frames land under
+            # e2e-shots/ through SHOT_DIR or ports/_shared/evidence/).
+            printf 'circle e2e evidence landing dir\n' > "$PWD/ports/_shared/evidence/circle-evidence.txt"
+            pin=$(awk -F'"' '/^horizon[[:space:]]*=/{print $2; exit}' horizon-mod.toml)
+            [ -n "$pin" ] || { echo "no horizon pin in horizon-mod.toml"; exit 1; }
+            sums=$(curl -fsSL "https://dl.playhorizon.dev/sdk-$pin/SHA256SUMS" | sha256sum | cut -d' ' -f1)
+            {
+              echo "export MOD_ID=incontrol"
+              echo "export E2E_ROOT=$E2E_ROOT"
+              echo "export E2E_DATA=$E2E_DATA"
+              echo "export E2E_CONFIG=$E2E_CONFIG"
+              echo "export E2E_HOME=$E2E_HOME"
+              # GH template exports these globally; Circle previously left
+              # them unset, breaking harnesses that check the hosted data
+              # home (universalgrid: "a hosted run exports XDG_DATA_HOME or
+              # E2E_DATA") and HOME-relative tools. Also export E2E_HOME for
+              # harnesses that read it directly.
+              echo "export HOME=$E2E_HOME"
+              echo "export XDG_DATA_HOME=$E2E_DATA"
+              echo "export XDG_CONFIG_HOME=$E2E_CONFIG"
+              echo "export SDK_PIN=$pin"
+              echo "export SDK_PIN7=${pin:0:7}"
+              echo "export SDK_SUMS_SHA=$sums"
+              echo "export RUN_SELFTEST=true"
+              echo "export BUILD_PACKAGE_IF_MISSING=false"
+              echo "export LAUNCHER_VERSION=0.2.123"
+              echo "export LAUNCHER_TARBALL_SHA=abbc53360ae94e3e9613c42af239c6dc657cf36d911cc475313a5f3e1f10f1e5"
+              echo "export LAUNCHER=$PWD/.launcher-bin/horizon-launcher"
+              echo "export HORIZON_SDK_BASE=https://dl.playhorizon.dev"
+            } > .e2e-env
+            mkdir -p .hmod-tool
+            echo "pin: $pin (short ${pin:0:7}) SHA256SUMS sha256: $sums"
+            echo "$pin" > logs/sdk-pin-e2e.txt
+      - restore_cache:
+          keys:
+            - incontrol-launcher-{{ checksum "horizon-mod.toml" }}-v1
+            - incontrol-launcher-
+      - run:
+          name: Fetch released launcher 0.2.123 (sha256-verified, cache-aware)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            if [ -x "$LAUNCHER" ]; then
+              echo "launcher restored from cache: $LAUNCHER"
+            else
+              base="https://github.com/horizon-rust/horizon/releases/download/launcher%40$LAUNCHER_VERSION"
+              mkdir -p "$PWD/.launcher-bin"
+              curl -fsSL -m 600 -o "$PWD/.launcher-bin/horizon-launcher-linux-x86_64.tar.gz" "$base/horizon-launcher-linux-x86_64.tar.gz"
+              got=$(sha256sum "$PWD/.launcher-bin/horizon-launcher-linux-x86_64.tar.gz" | cut -d' ' -f1)
+              [ "$got" = "$LAUNCHER_TARBALL_SHA" ] || { echo "launcher tarball sha256 $got != recorded $LAUNCHER_TARBALL_SHA"; exit 1; }
+              tar xzf "$PWD/.launcher-bin/horizon-launcher-linux-x86_64.tar.gz" -C "$PWD/.launcher-bin"
+              chmod +x "$PWD/.launcher-bin/horizon-launcher"
+              echo "launcher fetched + sha256-verified"
+            fi
+            "$LAUNCHER" --version
+            sha256sum "$LAUNCHER"
+      - save_cache:
+          key: incontrol-launcher-{{ checksum "horizon-mod.toml" }}-v1
+          paths:
+            - .launcher-bin
+      - run:
+          name: Discover + install Nightly for the pin
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            lrun() { env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" "$@"; }
+            tag=$(lrun versions --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); rows=d if isinstance(d,list) else d.get('versions',[]); names=[r if isinstance(r,str) else r.get('tag','') for r in rows]; print(next((n for n in names if n.endswith('-$SDK_PIN7')), ''))")
+            [ -n "$tag" ] || { echo "no nightly tag ends with -$SDK_PIN7"; lrun versions --json 2>&1 | head -c 600; exit 1; }
+            echo "export NIGHTLY_TAG=$tag" >> .e2e-env
+            echo "nightly tag: $tag"
+            set -a; . ./.e2e-env; set +a
+            lrun install "$NIGHTLY_TAG" --json
+            test -d "$E2E_DATA/horizon-launcher/versions/$NIGHTLY_TAG"
+            echo "nightly installed: $NIGHTLY_TAG"
+      - run:
+          name: Minimal Minecraft folder from Mojang public downloads
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            python3 - <<'PYEOF'
+            import concurrent.futures, hashlib, json, os, urllib.request
+            lock = json.load(open(os.environ['E2E_DATA'] + '/horizon-launcher/versions/' + os.environ['NIGHTLY_TAG'] + '/research-lock.json'))['minecraft']
+            ver, msha = lock['version'], lock['manifest_sha1']
+            MC = os.path.join(os.getcwd(), '.minecraft')
+            vdir = os.path.join(MC, 'versions', ver)
+            os.makedirs(vdir, exist_ok=True)
+            def get(url):
+                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+                return urllib.request.urlopen(req, timeout=300).read()
+            vj = get(f'https://piston-meta.mojang.com/v1/packages/{msha}/{ver}.json')
+            assert hashlib.sha1(vj).hexdigest() == msha, 'manifest sha1 mismatch'
+            open(os.path.join(vdir, f'{ver}.json'), 'wb').write(vj)
+            doc = json.loads(vj)
+            client = doc['downloads']['client']
+            jar = get(client['url'])
+            assert hashlib.sha1(jar).hexdigest() == client['sha1'] == lock['client_sha1'], 'client sha1 mismatch'
+            open(os.path.join(vdir, f'{ver}.jar'), 'wb').write(jar)
+            print(f'version json+client jar OK ({ver}, {len(jar)} bytes, sha1 verified)')
+            jobs = []
+            for l in doc.get('libraries', []):
+                a = (l.get('downloads') or {}).get('artifact')
+                if a and a.get('url') and a.get('path'):
+                    jobs.append((a['url'], os.path.join(MC, 'libraries', a['path']), a.get('sha1', '')))
+            print(f'library artifacts: {len(jobs)}')
+            def one(job):
+                url, path, sha1 = job
+                if os.path.exists(path) and os.path.getsize(path) > 0:
+                    return ('skip', path)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                data = get(url)
+                if sha1 and hashlib.sha1(data).hexdigest() != sha1:
+                    return ('SHA-MISMATCH', path)
+                open(path, 'wb').write(data)
+                return ('ok', path)
+            bad = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                for st, path in ex.map(one, jobs):
+                    if st not in ('ok', 'skip'):
+                        bad.append((st, path))
+            print('bad artifacts:', bad)
+            assert not bad
+            print('minimal minecraft folder ready:', MC)
+            PYEOF
+      - run:
+          name: launcher prepare 26.4.1 resources + assert marker
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            lrun() { env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" "$@"; }
+            ( while sleep 60; do echo "[keepalive] $(date -u +%FT%TZ) launcher prepare still running"; done ) &
+            KA_PID=$!
+            trap 'kill "$KA_PID" 2>/dev/null || true' EXIT
+            set +e
+            timeout 1800 env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" prepare --version "$NIGHTLY_TAG" --minecraft "$PWD/.minecraft" --json > logs/prepare.log 2>&1
+            code=$?
+            set -e
+            kill "$KA_PID" 2>/dev/null || true
+            trap - EXIT
+            tail -n 20 logs/prepare.log
+            echo "EXIT:$code" | tee -a logs/prepare.log
+            [ $code -eq 0 ] || exit $code
+            RES_VERSION=$(python3 -c "import json,os; print(json.load(open(os.environ['E2E_DATA']+'/horizon-launcher/versions/'+os.environ['NIGHTLY_TAG']+'/research-lock.json'))['minecraft']['version'])")
+            RES_DIR="$E2E_DATA/horizon-launcher/versions/$NIGHTLY_TAG/.local/horizon-client/$RES_VERSION"
+            test -f "$RES_DIR/horizon-resources.json" || { echo "no horizon-resources.json under $RES_DIR"; exit 1; }
+            echo "export RES_VERSION=$RES_VERSION" >> .e2e-env
+            echo "export RES_DIR=$RES_DIR" >> .e2e-env
+            echo "prepared: $RES_DIR"
+      - run:
+          name: Instance e2e + seed SDK index (URL base)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            lrun() { env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" "$@"; }
+            lrun instance create e2e --json > /dev/null 2>&1 || true
+            lrun instance version e2e "$NIGHTLY_TAG" --json
+            SDKC="$E2E_DATA/horizon-launcher/native/sdk"
+            mkdir -p "$SDKC/$SDK_PIN" "$SDKC/versions"
+            for f in sdk.json surface.json; do curl -fsSL -o "$SDKC/$SDK_PIN/$f" "https://dl.playhorizon.dev/sdk-$SDK_PIN/$f"; done
+            printf '%s\n' "$SDK_PIN" > "$SDKC/versions/$NIGHTLY_TAG"
+            echo "seeded $SDKC/$SDK_PIN + versions/$NIGHTLY_TAG = $SDK_PIN"
+      - run:
+          name: native-build (released launcher 0.2.123 direct)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            lrun() { env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" "$@"; }
+            ( while sleep 60; do echo "[keepalive] $(date -u +%FT%TZ) native-build still running"; done ) &
+            KA_PID=$!
+            trap 'kill "$KA_PID" 2>/dev/null || true' EXIT
+            set +e
+            timeout 2400 env XDG_DATA_HOME="$E2E_DATA" XDG_CONFIG_HOME="$E2E_CONFIG" HOME="$E2E_HOME" HORIZON_SDK_BASE="$HORIZON_SDK_BASE" "$LAUNCHER" native-build "$PWD" --instance e2e --trust-native-code --json > logs/native-build.log 2>&1
+            code=$?
+            tail -n 30 logs/native-build.log
+            kill "$KA_PID" 2>/dev/null || true
+            trap - EXIT
+            echo "EXIT:$code" | tee -a logs/native-build.log
+            exit $code
+      - run:
+          name: Export built + control versions
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            V="$E2E_DATA/horizon-launcher/versions"
+            built=$(ls -dt "$V"/native-"$SDK_PIN7"-* | head -n 1)
+            [ -n "$built" ] && [ -d "$built" ] || { echo "no native-$SDK_PIN7-* version built"; ls "$V"; exit 1; }
+            python3 - "$built/native-mods.json" "$SDK_PIN" "$MOD_ID" <<'PYEOF'
+            import json, sys
+            d = json.load(open(sys.argv[1]))
+            assert d.get('horizon') == sys.argv[2], d.get('horizon')
+            assert any(m.get('id') == sys.argv[3] for m in d.get('mods', [])), d
+            assert not d.get('left_out'), d.get('left_out')
+            print('native-mods.json OK:', d.get('horizon', '')[:7], [m.get('id') for m in d.get('mods', [])])
+            PYEOF
+            exp() { rm -rf "$2"; mkdir -p "$2"; for f in "$1"/horizon-client "$1"/horizon-ctl "$1"/lib*.so "$1"/horizon-wasm-std.wasm "$1"/research-lock.json "$1"/PLAY.txt; do if test -e "$f"; then cp -a "$f" "$2/"; fi; done; if test -d "$1/horizon-native-mods"; then cp -a "$1/horizon-native-mods" "$2/"; fi; if test -f "$1/native-mods.json"; then cp -a "$1/native-mods.json" "$2/"; fi; echo "exported $1 -> $2 ($(ls "$2" | wc -l) entries)"; ls "$2"; }
+            exp "$built" "$E2E_ROOT/exports/$MOD_ID"
+            test -d "$E2E_ROOT/exports/$MOD_ID/horizon-native-mods" || { echo "export missing horizon-native-mods dir"; exit 1; }
+            echo "built export horizon-native-mods contents:"; ls "$E2E_ROOT/exports/$MOD_ID/horizon-native-mods"
+            exp "$V/$NIGHTLY_TAG" "$E2E_ROOT/exports/control"
+            if ldd "$E2E_ROOT/exports/$MOD_ID/horizon-client" 2>/dev/null | grep -q 'not found'; then echo "exported game misses libraries:"; ldd "$E2E_ROOT/exports/$MOD_ID/horizon-client" | grep 'not found'; exit 1; fi
+            echo "exported built $(basename "$built") + control $NIGHTLY_TAG; ldd clean"
+      - restore_cache:
+          name: Restore cargo-horizon-mod tool cache (pin-keyed)
+          keys:
+            - incontrol-hmodtool-{{ checksum "horizon-mod.toml" }}-v1
+            - incontrol-hmodtool-
+      - run:
+          name: Build delivered package if missing (BUILD_PACKAGE_IF_MISSING knob)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            if [ "$BUILD_PACKAGE_IF_MISSING" != "true" ]; then echo "BUILD_PACKAGE_IF_MISSING=$BUILD_PACKAGE_IF_MISSING: skipped"; exit 0; fi
+            if [ -f "$MOD_ID.hmod" ]; then echo "delivered package present: $MOD_ID.hmod"; exit 0; fi
+            echo "no root $MOD_ID.hmod; building it in-workflow (harness precondition)"
+            ( while sleep 60; do echo "[keepalive] $(date -u +%FT%TZ) package build still running"; done ) &
+            KA_PID=$!
+            trap 'kill "$KA_PID" 2>/dev/null || true' EXIT
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            pin=$(grep -E '^horizon[[:space:]]*=' horizon-mod.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+            if [ ! -f .horizon/sdk/api/crates/horizon-mod-api/Cargo.toml ]; then
+              base="https://dl.playhorizon.dev/sdk-$pin"
+              mkdir -p .sdk-cache .horizon/sdk/api
+              curl -fsSLO "$base/sdk.json" && curl -fsSLO "$base/SHA256SUMS" && curl -fsSLO "$base/api-source.tar.xz"
+              mv sdk.json SHA256SUMS api-source.tar.xz .sdk-cache/
+              grep '  api-source.tar.xz$' .sdk-cache/SHA256SUMS | (cd .sdk-cache && sha256sum -c --quiet -)
+              tar -xJf .sdk-cache/api-source.tar.xz -C .horizon/sdk/api
+            fi
+            # cargo-horizon-mod is not installed on cimg/rust (measured: "no such
+            # command: horizon-mod", dynamictrees Circle pipeline 8). Build it from
+            # the pin's api-source into .hmod-tool and put it on PATH, mirroring
+            # template-pipeline.yml's hmodtool step.
+            if ! command -v cargo-horizon-mod > /dev/null 2>&1 && [ ! -x "$PWD/.hmod-tool/cargo-horizon-mod" ]; then
+              if [ ! -d .horizon/sdk/api/crates/cargo-horizon-mod ]; then
+                src=$(mktemp -d); archive=$(mktemp --suffix=.tar.gz)
+                curl -fsSL -m 900 -o "$archive" "https://codeload.github.com/horizon-rust/horizon/tar.gz/$pin"
+                tar xzf "$archive" -C "$src" --strip-components=1
+                CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/hmodtool-target \
+                  timeout 1200 cargo build --release --locked --manifest-path "$src/crates/cargo-horizon-mod/Cargo.toml" > logs/hmodtool-build.log 2>&1 \
+                  || { tail -n 10 logs/hmodtool-build.log; echo "cargo-horizon-mod build failed"; exit 1; }
+                mkdir -p "$PWD/.hmod-tool"
+                cp /tmp/hmodtool-target/release/cargo-horizon-mod "$PWD/.hmod-tool/cargo-horizon-mod"
+                rm -rf "$src" "$archive" /tmp/hmodtool-target
+              else
+                mkdir -p "$PWD/.hmod-tool"
+                CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/hmodtool-target \
+                  timeout 1200 cargo build --release --locked --manifest-path .horizon/sdk/api/crates/cargo-horizon-mod/Cargo.toml > logs/hmodtool-build.log 2>&1 \
+                  || { tail -n 10 logs/hmodtool-build.log; echo "cargo-horizon-mod build failed"; exit 1; }
+                cp /tmp/hmodtool-target/release/cargo-horizon-mod "$PWD/.hmod-tool/cargo-horizon-mod"
+                rm -rf /tmp/hmodtool-target
+              fi
+            fi
+            export PATH="$PWD/.hmod-tool:$PATH"
+            cargo-horizon-mod --version || true
+            rm -f Cargo.lock
+            set +e
+            timeout 1200 env -u HORIZON_SDK_BASE cargo horizon-mod build > logs/package-build.log 2>&1
+            code=$?
+            set -e
+            tail -n 15 logs/package-build.log
+            echo "EXIT:$code" | tee -a logs/package-build.log
+            [ $code -eq 0 ] || exit $code
+            if [ ! -f "$MOD_ID.hmod" ] && [ -f "target/horizon-mod/$MOD_ID.hmod" ]; then cp "target/horizon-mod/$MOD_ID.hmod" "$MOD_ID.hmod"; fi
+            test -f "$MOD_ID.hmod" || { echo "package build produced no $MOD_ID.hmod"; exit 1; }
+            echo "delivered package built in-workflow: $MOD_ID.hmod ($(stat -c %s "$MOD_ID.hmod") bytes)"
+      - save_cache:
+          name: Save cargo-horizon-mod tool cache (pin-keyed)
+          key: incontrol-hmodtool-{{ checksum "horizon-mod.toml" }}-v1
+          paths:
+            - .hmod-tool
+      - run:
+          name: Run tools/e2e.sh (default leg, Xvfb/lavapipe in-step)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            sudo mkdir -p /home/adlf/Desktop/all_the_mods_10_rust_rewrite/ports
+            sudo mkdir -p /tmp/opencode && sudo chown "$(id -u):$(id -g)" /tmp/opencode
+            sudo ln -sfn "$PWD" /home/adlf/Desktop/all_the_mods_10_rust_rewrite/ports/$MOD_ID
+            Xvfb :90 -screen 0 1280x720x24 -nolisten tcp > /dev/null 2>&1 &
+            XVFB_PID=$!
+            for _ in $(seq 100); do xdpyinfo -display :90 > /dev/null 2>&1 && break; sleep 0.1; done
+            xdpyinfo -display :90 > /dev/null 2>&1 || { echo "Xvfb did not answer within 10 s"; kill $XVFB_PID || true; exit 1; }
+            icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+            [ -n "$icd" ] || { echo "no lavapipe driver file"; kill $XVFB_PID || true; exit 1; }
+            export DISPLAY=:90 VK_DRIVER_FILES=$icd VK_ICD_FILENAMES=$icd
+            echo "lavapipe ICD: $icd"
+            mkdir -p "$E2E_ROOT/scratch" "$PWD/e2e-shots"
+            # Circle kills a step with no console output for 10 minutes; the
+            # harness output is redirected to logs/e2e-human.log, so print a
+            # keepalive line to the step console every 60 s (measured: 37
+            # jobs killed "Too long with no output" 2026-12-16).
+            ( while sleep 60; do echo "[keepalive] $(date -u +%FT%TZ) tools/e2e.sh still running"; done ) &
+            KA_PID=$!
+            trap 'kill "$KA_PID" 2>/dev/null || true' EXIT
+            set +e
+            env GAME="$E2E_ROOT/exports/$MOD_ID/horizon-client" CTL="$E2E_ROOT/exports/$MOD_ID/horizon-ctl" CONTROL_GAME="$E2E_ROOT/exports/control/horizon-client" RES="$RES_DIR" HORIZON_RES="$RES_DIR" E2E_TMP="$E2E_ROOT/scratch" SOCK="$E2E_ROOT/scratch/$MOD_ID-e2e.sock" GSOCK="$E2E_ROOT/scratch/$MOD_ID-e2e-guest.sock" SHOT_DIR="$PWD/e2e-shots" LOG="$PWD/logs/e2e-transcript.log" timeout 9000 bash tools/e2e.sh > logs/e2e-human.log 2>&1
+            code=$?
+            set -e
+            kill "$KA_PID" 2>/dev/null || true
+            trap - EXIT
+            tail -n 40 logs/e2e-transcript.log 2>/dev/null || tail -n 40 logs/e2e-human.log
+            echo "EXIT:$code"
+            kill $XVFB_PID || true
+            exit $code
+      - run:
+          name: Require screenshots for in-game e2e (default leg)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            mkdir -p "$PWD/logs"
+            gate_log="$PWD/logs/screenshot-gate.log"
+            set +e
+            # Owner ruling 2026-12-19: an in-game e2e must capture screenshots in
+            # the same default leg; "e2e.sh has no ctl screenshot call" is not an
+            # acceptable headless reason. Blocked/no-game harnesses skip cleanly.
+            python3 - <<'PYEOF'
+            import re, sys
+            from pathlib import Path
+            tools = Path("tools")
+            files = []
+            if (tools / "e2e.sh").is_file():
+                files.append(tools / "e2e.sh")
+            if tools.is_dir():
+                for p in sorted(tools.rglob("*")):
+                    if (p.is_file() and p.suffix in (".sh", ".bash", ".py")
+                            and "e2e" in p.name.lower() and p not in files):
+                        files.append(p)
+            ctl = re.compile(r"(?i)(?:\bhorizon-ctl\b|\bCTL\b)")
+            launch = re.compile(r"(?i)(?:\blaunch\b|--headless|--offscreen)")
+            for p in files:
+                try:
+                    text = p.read_text(errors="replace")
+                except OSError:
+                    continue
+                if p.suffix != ".py":
+                    text = "\n".join(l for l in text.splitlines()
+                                     if l.strip() and not l.lstrip().startswith("#"))
+                if ctl.search(text) and launch.search(text):
+                    sys.exit(0)
+            sys.exit(3)
+            PYEOF
+            in_game=$?
+            set -e
+            if [ "$in_game" -eq 3 ]; then
+              echo "screenshot gate: tools/e2e.sh launches no in-game phase; no frames required" | tee -a "$gate_log"
+              exit 0
+            fi
+            if [ "$in_game" -ne 0 ]; then
+              echo "::error::screenshot gate: harness scan failed (exit $in_game)" | tee -a "$gate_log"
+              exit 1
+            fi
+            shots=$( { find e2e-shots ports/_shared/evidence "$E2E_ROOT/scratch" -type f -name '*.png' 2>/dev/null || true; } | wc -l | tr -d ' ')
+            if [ "$shots" -eq 0 ]; then
+              echo "::error::in-game e2e PASSED but captured 0 PNGs: add ctl screenshot \"\$SHOT_DIR/<name>.png\" in the same default e2e leg (owner ruling 2026-12-19); 'the harness has no screenshot call' is not an acceptable headless reason" | tee -a "$gate_log"
+              exit 1
+            fi
+            echo "screenshot gate: $shots PNG frame(s) captured in the default e2e leg" | tee -a "$gate_log"
+      - run:
+          name: Inverted SELFTEST leg (must fail)
+          command: |
+            set -eu
+            set -a; . ./.e2e-env; set +a
+            if [ "$RUN_SELFTEST" != "true" ]; then echo "RUN_SELFTEST=$RUN_SELFTEST: inverted leg skipped"; exit 0; fi
+            sudo mkdir -p /home/adlf/Desktop/all_the_mods_10_rust_rewrite/ports
+            sudo mkdir -p /tmp/opencode && sudo chown "$(id -u):$(id -g)" /tmp/opencode
+            sudo ln -sfn "$PWD" /home/adlf/Desktop/all_the_mods_10_rust_rewrite/ports/$MOD_ID
+            Xvfb :90 -screen 0 1280x720x24 -nolisten tcp > /dev/null 2>&1 &
+            XVFB_PID=$!
+            for _ in $(seq 100); do xdpyinfo -display :90 > /dev/null 2>&1 && break; sleep 0.1; done
+            xdpyinfo -display :90 > /dev/null 2>&1 || { echo "Xvfb did not answer within 10 s"; kill $XVFB_PID || true; exit 1; }
+            icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+            [ -n "$icd" ] || { echo "no lavapipe driver file"; kill $XVFB_PID || true; exit 1; }
+            export DISPLAY=:90 VK_DRIVER_FILES=$icd VK_ICD_FILENAMES=$icd
+            mkdir -p "$E2E_ROOT/scratch" "$PWD/e2e-shots"
+            ( while sleep 60; do echo "[keepalive] $(date -u +%FT%TZ) selftest still running"; done ) &
+            KA_PID=$!
+            trap 'kill "$KA_PID" 2>/dev/null || true' EXIT
+            set +e
+            env GAME="$E2E_ROOT/exports/$MOD_ID/horizon-client" CTL="$E2E_ROOT/exports/$MOD_ID/horizon-ctl" CONTROL_GAME="$E2E_ROOT/exports/control/horizon-client" RES="$RES_DIR" HORIZON_RES="$RES_DIR" E2E_TMP="$E2E_ROOT/scratch" SOCK="$E2E_ROOT/scratch/$MOD_ID-e2e.sock" GSOCK="$E2E_ROOT/scratch/$MOD_ID-e2e-guest.sock" SHOT_DIR="$PWD/e2e-shots" LOG="$PWD/logs/e2e-selftest-transcript.log" SELFTEST=1 timeout 2400 bash tools/e2e.sh > logs/e2e-selftest.log 2>&1
+            code=$?
+            set -e
+            kill "$KA_PID" 2>/dev/null || true
+            trap - EXIT
+            tail -n 40 logs/e2e-selftest-transcript.log 2>/dev/null || tail -n 40 logs/e2e-selftest.log
+            echo "EXIT:$code"
+            kill $XVFB_PID || true
+            if [ $code -eq 0 ]; then echo "SELFTEST=1 run PASSED - inverted assertion did not fail"; exit 1; fi
+            echo "SELFTEST inverted leg failed as required (EXIT:$code)"
+      - store_artifacts:
+          path: logs
+          destination: logs
+      - store_artifacts:
+          path: e2e-shots
+          destination: shots
+      # Parity with the GH template's ports/_shared/evidence/**/*.png upload:
+      # harnesses that ignore SHOT_DIR and land frames under the campaign
+      # evidence path still export them (layout step creates the dir + marker).
+      - store_artifacts:
+          path: ports/_shared/evidence
+          destination: shots-evidence
+
+workflows:
+  test-full-incontrol:
+    when:
+      and:
+        - << pipeline.parameters.dispatch_tests >>
+        - << pipeline.parameters.run_e2e >>
+    jobs:
+      - ladder
+      - e2e
+  test-ladder-only-incontrol:
+    when:
+      and:
+        - << pipeline.parameters.dispatch_tests >>
+        - not: << pipeline.parameters.run_e2e >>
+    jobs:
+      - ladder
